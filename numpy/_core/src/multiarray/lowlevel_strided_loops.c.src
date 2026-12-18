@@ -1862,6 +1862,15 @@ gather_memcpy_block(const char *base, npy_intp stride, npy_intp dim, const char 
  * #mode = NPY_RAISE, NPY_WRAP, NPY_CLIP#
  */
         case @mode@:
+            if (stride == @width@ && step == sizeof(npy_intp)) {
+                /* constant strides let the compiler use scaled addressing */
+                for (npy_intp i = 0; status == 0 && i < blocks; i++) {
+                    status = npy_gather_memcpy(base + i * dim * @width@, @width@, dim, indices,
+                                               sizeof(npy_intp), n, out + i * n * @width@,
+                                               @width@, @mode@, invalid_index);
+                }
+                break;
+            }
             for (npy_intp i = 0; status == 0 && i < blocks; i++) {
                 status = npy_gather_memcpy(base + i * dim * stride, stride, dim, indices, step, n,
                                            out + i * n * @width@, @width@, @mode@, invalid_index);
