@@ -484,7 +484,7 @@ class TestForwardDispatch:
         for n_pos_max, n_required in [(2, 0), (1, 2), (0, -1)]:
             with pytest.raises(ValueError, match="inconsistent"):
                 _ArrayFunctionDispatcher(
-                    ((0,), (("a",), n_pos_max, n_required, False), None),
+                    ((0,), (("a",), n_pos_max, n_required, False), None, 0),
                     lambda a: a)
 
     def test_forward_gates_all_relevant_args(self):
@@ -1331,6 +1331,48 @@ class TestTupleSpecDispatch:
             np.sum(duck, 0, None, None, False, 0, True, "extra")
         # the valid call still dispatches
         assert np.sum(duck) == "duck"
+
+    def test_starred_arg_unpacks_exact_tuple(self):
+        # "*out": the items of an exact tuple are the relevant arguments;
+        # any other value is itself the relevant argument.
+        @array_function_dispatch(("a", "*out"))
+        def func(a, out=None):
+            return "original"
+
+        duck = _make_duck("duck")()
+        arr = np.arange(3)
+        assert func(arr) == "original"
+        assert func(arr, out=(None, arr)) == "original"
+        assert func(arr, out=(arr, duck)) == "duck"
+        assert func(arr, (duck, None)) == "duck"
+        assert func(arr, out=duck) == "duck"
+        # only exact tuples are unpacked
+        assert func(arr, out=[duck]) == "original"
+        # more items than fit the on-stack buffer
+        assert func(arr, out=(None,) * 200) == "original"
+        assert func(arr, out=(None,) * 200 + (duck,)) == "duck"
+
+    def test_starred_arg_forward_requires_strict_slot(self):
+        # A tuple passes the relevant-arg check of the forward fast path,
+        # so an unpacked argument may only map to the out/where slot.
+        with pytest.raises(ValueError, match="unpacked relevant argument"):
+            @array_function_dispatch(
+                ("a", "*v"),
+                forward=(np.ndarray.searchsorted, ("a", "v")))
+            def _f(a, v):
+                return a
+
+    def test_minmax_out_tuple(self):
+        # np.minmax uses "*out" together with the reduction fast path
+        arr = np.arange(6.).reshape(2, 3)
+        duck = _make_duck("duck")()
+        out = (np.empty(3), np.empty(3))
+        res = np.minmax(arr, axis=0, out=out)
+        assert res[0] is out[0] and res[1] is out[1]
+        assert_equal(out[0], [0, 1, 2])
+        assert_equal(out[1], [3, 4, 5])
+        assert np.minmax(arr, axis=0, out=(out[0], duck)) == "duck"
+        assert np.minmax(arr, axis=0, out=(duck, out[1])) == "duck"
 
 
 class TestDispatchFormEquivalence:

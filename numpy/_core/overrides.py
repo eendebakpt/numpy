@@ -152,9 +152,10 @@ add_docstring(
         Either a dispatcher function that returns a single sequence-like
         object of all relevant arguments (same signature as the
         implementation, except default values), a ``(spec, sig_info,
-        forward_spec)`` tuple built by ``array_function_dispatch`` from
-        a tuple-spec, or ``None`` for a ``like=`` dispatcher (called with
-        ``like`` as the first positional argument).
+        forward_spec, unpack_mask)`` tuple built by
+        ``array_function_dispatch`` from a tuple-spec, or ``None`` for a
+        ``like=`` dispatcher (called with ``like`` as the first positional
+        argument).
     implementation : function
         Function that implements the operation on NumPy arrays without
         overrides.  Arguments passed calling the ``_ArrayFunctionDispatcher``
@@ -216,9 +217,15 @@ def _resolve_relevant_arg_spec(implementation, relevant_arg_names):
     """Resolve arg names into parameter indices against ``implementation``'s
     signature; rejects an empty spec, ``*args``, and unknown names.
 
-    Returns ``(indices, sig_info)`` with ``sig_info =
-    (param_names, n_pos_max, n_required, has_varkw)``.  Index ``i`` may be
-    matched positionally iff ``i < n_pos_max`` and by keyword iff
+    A name with a leading ``"*"`` (e.g. ``"*out"``) marks an argument
+    whose items are the relevant arguments when it is passed as an exact
+    tuple.
+
+    Returns ``(indices, sig_info, unpack_mask)`` with ``sig_info =
+    (param_names, n_pos_max, n_required, has_varkw)``; bit ``i`` of
+    ``unpack_mask`` is set when the i-th relevant argument is starred.
+    Parameter ``i`` may be matched positionally iff ``i < n_pos_max`` and
+    by keyword iff
     ``param_names[i] is not None``, so signature-invalid calls raise
     TypeError instead of dispatching on the wrong argument.
     """
@@ -267,18 +274,22 @@ def _resolve_relevant_arg_spec(implementation, relevant_arg_names):
                 and pos == n_required):
             n_required += 1
     resolved = []
-    for name in relevant_arg_names:
+    unpack_mask = 0
+    for i, name in enumerate(relevant_arg_names):
         if not isinstance(name, str):
             raise TypeError(
                 f"tuple-spec dispatcher must contain only strings; "
                 f"got {name!r}")
+        if name.startswith("*"):
+            name = name[1:]
+            unpack_mask |= 1 << i
         if name not in spec:
             raise RuntimeError(
                 f"relevant arg {name!r} not found in "
                 f"{implementation.__qualname__} signature")
         resolved.append(spec[name])
     sig_info = (tuple(param_names), n_pos_max, n_required, has_varkw)
-    return tuple(resolved), sig_info
+    return tuple(resolved), sig_info, unpack_mask
 
 
 def array_function_dispatch(dispatcher=None, module=None, verify=True,
@@ -298,6 +309,8 @@ def array_function_dispatch(dispatcher=None, module=None, verify=True,
 
         If a tuple of strings: names of positional/keyword arguments of the
         decorated function that should be checked for ``__array_function__``.
+        A leading ``"*"`` (e.g. ``"*out"``) checks the items of the argument
+        instead when it is passed as a tuple.
 
         If ``None``, the first argument is used as the single `like=` argument
         and not passed on.  A function implementing `like=` must call its
@@ -364,7 +377,7 @@ def array_function_dispatch(dispatcher=None, module=None, verify=True,
 
     def decorator(implementation):
         if is_tuple_spec:
-            spec, sig_info = _resolve_relevant_arg_spec(
+            spec, sig_info, unpack_mask = _resolve_relevant_arg_spec(
                 implementation, dispatcher)
             if reduction is not None:
                 # reduction=<ufunc> is sugar for forwarding to ufunc.reduce
@@ -380,7 +393,7 @@ def array_function_dispatch(dispatcher=None, module=None, verify=True,
             else:
                 forward_spec = None
             public_api = _ArrayFunctionDispatcher(
-                (spec, sig_info, forward_spec), implementation)
+                (spec, sig_info, forward_spec, unpack_mask), implementation)
         else:
             if verify:
                 if dispatcher is not None:

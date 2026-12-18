@@ -499,6 +499,8 @@ typedef struct {
     /* The relevant args are parameter indices into param_names. */
     Py_ssize_t n_relevant_args;
     uint8_t relevant_idx[NPY_MAXARGS];
+    /* Bit i: an exact tuple passed for relevant arg i is unpacked. */
+    npy_uint64 unpack_mask;
     npy_forward_info *forward;
     /* The following fields are used to clean up TypeError messages only: */
     PyObject *dispatcher_name;
@@ -631,7 +633,18 @@ try_forward(PyArray_ArrayFunctionDispatcherObject *self,
 
     *result = PyObject_Vectorcall(
             fwd->call, slots, fwd->n_pos, fwd->kwnames);
-    return *result != NULL ? 1 : -1;
+    if (*result == NULL) {
+        /* No loop for this dtype: the Python implementation may have a
+         * fallback (e.g. `minmax` via `min`/`max`), otherwise it raises
+         * the same error. */
+        if (PyErr_ExceptionMatches(
+                _npy_module_state->static_pydata._UFuncNoLoopError)) {
+            PyErr_Clear();
+            return 0;
+        }
+        return -1;
+    }
+    return 1;
 }
 
 
@@ -780,6 +793,54 @@ lookup_relevant_arg(
 
 
 /*
+ * Collect the relevant args of a tuple-spec dispatcher with starred
+ * entries into `*items`, unpacking exact tuples passed for those.
+ * `*items` is `stack` (NPY_MAXARGS entries) unless the unpacked tuples
+ * need more room; the caller then frees it.  Returns the number of
+ * items (borrowed references), or -1 on error.
+ */
+static Py_ssize_t
+collect_unpacked_relevant_args(
+        const PyArray_ArrayFunctionDispatcherObject *self,
+        PyObject *const *args, Py_ssize_t nargs,
+        PyObject *kwnames, Py_ssize_t nkwargs,
+        PyObject **stack, PyObject ***items)
+{
+    PyObject *values[NPY_MAXARGS];
+    Py_ssize_t total = 0;
+    for (Py_ssize_t i = 0; i < self->n_relevant_args; i++) {
+        values[i] = lookup_relevant_arg(
+                self, i, args, nargs, kwnames, nkwargs);
+        int unpack = ((self->unpack_mask >> i) & 1)
+                && PyTuple_CheckExact(values[i]);
+        total += unpack ? PyTuple_GET_SIZE(values[i]) : 1;
+    }
+    *items = stack;
+    if (total > NPY_MAXARGS) {
+        *items = PyMem_New(PyObject *, total);
+        if (*items == NULL) {
+            PyErr_NoMemory();
+            return -1;
+        }
+    }
+    Py_ssize_t n = 0;
+    for (Py_ssize_t i = 0; i < self->n_relevant_args; i++) {
+        if (((self->unpack_mask >> i) & 1)
+                && PyTuple_CheckExact(values[i])) {
+            Py_ssize_t size = PyTuple_GET_SIZE(values[i]);
+            for (Py_ssize_t j = 0; j < size; j++) {
+                (*items)[n++] = PyTuple_GET_ITEM(values[i], j);
+            }
+        }
+        else {
+            (*items)[n++] = values[i];
+        }
+    }
+    return n;
+}
+
+
+/*
  * Validate the call shape before forwarding to an __array_function__
  * override (the no-override path is validated by default_impl itself).
  * Returns 0 if valid, -1 with a TypeError set otherwise.
@@ -866,18 +927,33 @@ dispatcher_vectorcall(PyObject *obj,
          * all are safe, get_implementing_args_and_methods returns 0 and the
          * shared no-overrides path below calls default_impl. */
         public_api = (PyObject *)self;
-        PyObject *items[NPY_MAXARGS];
+        PyObject *stack_items[NPY_MAXARGS];
+        PyObject **items = stack_items;
+        Py_ssize_t n_items = self->n_relevant_args;
         Py_ssize_t nargs = PyVectorcall_NARGS(len_args);
         Py_ssize_t nkwargs = (kwnames != NULL) ? PyTuple_GET_SIZE(kwnames) : 0;
 
-        for (Py_ssize_t i = 0; i < self->n_relevant_args; i++) {
-            items[i] = lookup_relevant_arg(
-                    self, i, args, nargs, kwnames, nkwargs);
+        if (self->unpack_mask == 0) {
+            for (Py_ssize_t i = 0; i < n_items; i++) {
+                items[i] = lookup_relevant_arg(
+                        self, i, args, nargs, kwnames, nkwargs);
+            }
+        }
+        else {
+            n_items = collect_unpacked_relevant_args(
+                    self, args, nargs, kwnames, nkwargs,
+                    stack_items, &items);
+            if (n_items < 0) {
+                return NULL;
+            }
         }
 
         num_implementing_args = get_implementing_args_and_methods(
-                items, self->n_relevant_args,
+                items, n_items,
                 implementing_args, array_function_methods);
+        if (items != stack_items) {
+            PyMem_Free(items);
+        }
         if (num_implementing_args < 0) {
             return NULL;
         }
@@ -1020,7 +1096,8 @@ cleanup:
 
 
 /*
- * Fill self's tuple-spec fields from ``(spec, sig_info, forward_spec)``
+ * Fill self's tuple-spec fields from ``(spec, sig_info, forward_spec,
+ * unpack_mask)``
  * as built by array_function_dispatch.  Returns -1 with an exception set
  * on error; partial fields are released by dispatcher_dealloc.
  */
@@ -1029,9 +1106,10 @@ init_relevant_arg_spec(
         PyArray_ArrayFunctionDispatcherObject *self, PyObject *full_spec)
 {
     PyObject *spec, *sig_info, *forward_spec;
-    if (!PyArg_ParseTuple(full_spec, "O!O!O:_ArrayFunctionDispatcher",
+    unsigned long long unpack_mask;
+    if (!PyArg_ParseTuple(full_spec, "O!O!OK:_ArrayFunctionDispatcher",
             &PyTuple_Type, &spec, &PyTuple_Type, &sig_info,
-            &forward_spec)) {
+            &forward_spec, &unpack_mask)) {
         return -1;
     }
 
@@ -1109,6 +1187,7 @@ init_relevant_arg_spec(
         }
         self->relevant_idx[i] = (uint8_t)idx;
     }
+    self->unpack_mask = (npy_uint64)unpack_mask;
 
     if (forward_spec != Py_None) {
         PyObject *fwd_call, *slots_tup, *defaults_tup, *fwd_kwnames;
@@ -1181,6 +1260,19 @@ init_relevant_arg_spec(
         if (where_slot > 0) {
             fwd->strict_slots |= 1u << where_slot;
         }
+        /* An unpacked tuple can hold overrides, so it must be declined:
+         * only the strict check rejects tuples. */
+        for (Py_ssize_t i = 0; i < self->n_relevant_args; i++) {
+            int slot = fwd->slots[self->relevant_idx[i]];
+            if (((self->unpack_mask >> i) & 1) && slot > 0
+                    && !(fwd->strict_slots & (1u << slot))) {
+                PyErr_SetString(PyExc_ValueError,
+                        "an unpacked relevant argument can only be "
+                        "forwarded to the out or where slot");
+                PyMem_Free(fwd);
+                return -1;
+            }
+        }
         /* try_forward only checks passed values */
         for (int s = 1; s < n_slots; s++) {
             if (!forward_value_ok(fwd, s, PyTuple_GET_ITEM(defaults_tup, s))) {
@@ -1220,6 +1312,7 @@ dispatcher_new(PyTypeObject *cls, PyObject *args, PyObject *kwargs)
     self->relevant_arg_func = NULL;
     self->default_impl = NULL;
     self->n_relevant_args = 0;
+    self->unpack_mask = 0;
     self->param_names = NULL;
     self->n_params = 0;
     self->n_pos_max = 0;

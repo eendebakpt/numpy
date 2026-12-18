@@ -3334,12 +3334,7 @@ def _minmax_separate(a, axis, out, keepdims, initial, where):
     return out_min, max_value
 
 
-def _minmax_dispatcher(a, axis=None, out=None, keepdims=None, initial=None,
-                       where=None):
-    return (a, *out) if type(out) is tuple else (a, out)
-
-
-@array_function_dispatch(_minmax_dispatcher)
+@array_function_dispatch(("a", "*out"), reduction=um.minimummaximum)
 def minmax(a, axis=None, out=None, keepdims=np._NoValue, initial=np._NoValue,
            where=np._NoValue):
     """
